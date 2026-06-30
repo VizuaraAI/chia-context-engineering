@@ -1,0 +1,1989 @@
+{
+ "sections": [
+  {
+   "id": "why",
+   "heading": "Why context engineering for Chia",
+   "lede": "Chia turns \"Raise a PO on supplier S001 for 100 units of ITEM-100\" into real Ramco ERP actions. The hard part isn't the LLM — it's keeping the LLM out of almost everything, so the work stays cheap, fast, and predictable.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "Picture the naive build first. A general-purpose LLM orchestrator assumes zero domain knowledge, so it drops an LLM into every node of the flow. It asks a model to decide which journey to run, then to read the journey file, then to map slots, then to walk the approval rules, then to call the Ramco service. Every step is a fresh round of reasoning over text it shouldn't need to see."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "The core problem",
+     "text": "An LLM in every node means the whole journey definition gets shoved into the context window — for a real Ramco PO-create journey that is 197 slots, 146 tools, and 493 rules. That single file bloats context, burns tokens on every turn, adds latency, and makes execution non-deterministic: the same 'approve PO #4685' can take a different path twice."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Bloat — the 197/146/493 JSON plus the algorithm body never fits cleanly and crowds out the actual conversation.",
+      "Cost — re-reading those rules on every turn burns tokens for work that is pure lookup or pure arithmetic.",
+      "Latency — each extra LLM hop (locate file, read JSON, run rules) is a round-trip the user waits on.",
+      "Unpredictability — letting a model 'reason' over the 493 approval rules of approve_po means it can skip or invent a guard like PO.state == Fresh."
+     ]
+    },
+    {
+     "type": "para",
+     "text": "The thesis of this whole document: put the LLM only where genuine reasoning happens, and make everything else deterministic code. Selecting the right journey from the Brain's graph needs reasoning. Resolving 'our usual vendor' to S001, or deciding the audit predicate for 'POs with no approved PR', needs reasoning. Locating the journey file does not. Running the 493 rules of approve_po does not. So those run as tools, outside the context window entirely."
+    },
+    {
+     "type": "callout",
+     "tone": "llm",
+     "title": "LLM stays only here",
+     "text": "Brain-SDK journey selection (rank candidate edges, pick create_po_from_pr) and the Resolver (map slots, choose bulk-vs-full-detail approve, converse with the user). Two places, not twenty."
+    },
+    {
+     "type": "callout",
+     "tone": "deterministic",
+     "title": "Everything else is code",
+     "text": "The Finder only locates the journey JSON — it returns a handle, never loading the file. The Executioner runs the algorithm step by step as a tool call; the 493 rules and the algorithm body are never read by the model. The journey JSON and its slot/tool/rule bodies are deliberately kept OUT of context."
+    },
+    {
+     "type": "note",
+     "text": "What does stay in context is thin: the Brain's return (journey ids, connections, field map, order), the Resolver's slot ledger (supplier_code: S001, quantity: 100, item_code: ITEM-100), the chosen algorithm name, the authorization verdict, and each journey's field-mapped output."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Context engineering for Chia, in one line",
+     "text": "Deciding exactly what enters the LLM context window and what stays out — so the model reasons only over the minimum it needs, while file lookup and rule execution run deterministically outside it."
+    }
+   ]
+  },
+  {
+   "id": "brain",
+   "heading": "The Brain is a state machine",
+   "lede": "CHIA's Brain is a journey knowledge graph modeled as a state machine. Every ERP document is a node that lives in exactly one state, every journey is an edge that mutates that state, and every edge is gated by a precondition.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "Documents are both NODES and STATES. A PO, PR, GR, Invoice, Quotation, or Sale Order is a node, and at any moment it sits in exactly one of a fixed set of states. The PO walks a defined lifecycle: Draft (saved but incomplete) -> Fresh (complete, ready to approve) -> Open (approved, can receive goods) -> Amended (reopened) -> Short/Closed (received and invoiced)."
+    },
+    {
+     "type": "table",
+     "headers": [
+      "PO State",
+      "Meaning",
+      "What it enables next"
+     ],
+     "rows": [
+      [
+       "Draft",
+       "Saved but incomplete",
+       "Finish lines, then move to Fresh"
+      ],
+      [
+       "Fresh",
+       "Complete, ready to approve",
+       "approve_po"
+      ],
+      [
+       "Open",
+       "Approved",
+       "Receive goods (create GR)"
+      ],
+      [
+       "Amended",
+       "Reopened after Open",
+       "Re-approve"
+      ],
+      [
+       "Short / Closed",
+       "Received and invoiced",
+       "Terminal"
+      ]
+     ]
+    },
+    {
+     "type": "para",
+     "text": "Journeys are EDGES that mutate state. An intra-node edge transitions one document within itself: approve_po moves a PO from Fresh to Open. An inter-node edge consumes one document to produce another: create_po_from_pr reads an approved PR and produces a PO (PR -> PO)."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Every edge carries a GUARD",
+     "text": "A guard is a state precondition checked BEFORE the journey can run. If the guard fails, the edge does not fire — the document is in the wrong state for the transition."
+    },
+    {
+     "type": "list",
+     "items": [
+      "approve_po guard: PO.state == Fresh (you cannot approve a Draft or re-approve an Open PO).",
+      "create_po_from_pr guard: PR.state == Approved AND uncovered_qty > 0 (the PR must be approved and still have quantity not yet covered by a PO)."
+     ]
+    },
+    {
+     "type": "para",
+     "text": "The Brain holds this graph, selects the right journey for a user's intent (ranking candidate edges between the named nodes), and hands the matching journey FILE to CHIA. For a composite ask it returns the journeys plus their connecting edges, the field mapping, and the execution ORDER — sequenced by state transitions. \"Approve PR#300, then create PO\" returns the approve-PR edge then the PR->PO link edge up front; PR must reach Approved before the link's guard passes."
+    },
+    {
+     "type": "callout",
+     "tone": "deterministic",
+     "title": "The Brain is GROUND TRUTH",
+     "text": "It owns nodes, edges, guards, and journey algorithms — the structural truth of the ERP. It makes NO user-level decisions. Whether THIS user is allowed to approve a PO, or which of two algorithms to run, is resolved later inside CHIA, never in the Brain."
+    },
+    {
+     "type": "note",
+     "text": "Mental model: the Brain answers \"what transitions exist and what must be true before each fires.\" It does not answer \"should this person do it right now\" — that is CHIA's job."
+    }
+   ]
+  },
+  {
+   "id": "overview",
+   "heading": "The two agents and three tools",
+   "lede": "CHIA splits every request into two agents. Agent 1 figures out *which* ERP journey you want; Agent 2 actually *runs* it through three tools in a fixed order. The trick is that only two of those steps ever touch an LLM — the rest is deterministic code, which keeps the context window small and execution predictable.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "Agent 1 is the intent agent. It reads your natural-language turn and calls the Brain SDK as a tool. The Brain is a journey knowledge graph (PO, PR, GR, Invoice as nodes; transitions as edges with guards). It returns either a single journey or — for a composite ask — the set of journeys plus their connections, field mapping, and execution order. It does NOT return the journey's full JSON."
+    },
+    {
+     "type": "para",
+     "text": "Agent 2 takes the journey the Brain named and runs three tools in order. FINDER locates the journey JSON file in the database (returns a handle/path/id — never loads the file). RESOLVER reads only a thin slot view, maps what you said into slot values, validates them, picks the algorithm, and resolves authorization. EXECUTIONER runs the algorithm step by step as code and fires the Ramco APIs."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Agent 1 — intent + Brain SDK: rank the graph, select the journey, attach its guard. LLM.",
+      "Agent 2 / Tool 1 — Finder: locate the journey JSON file, return a handle. Deterministic.",
+      "Agent 2 / Tool 2 — Resolver: slot→value mapping, validation, algorithm choice, authorization, may converse. LLM.",
+      "Agent 2 / Tool 3 — Executioner: run the algorithm as a tool, fire Ramco APIs, field-map the output. Deterministic."
+     ]
+    },
+    {
+     "type": "para",
+     "text": "Walk it once for: \"Raise a PO on supplier S001 for 100 units of ITEM-100.\""
+    },
+    {
+     "type": "table",
+     "headers": [
+      "Step",
+      "What happens",
+      "LLM?"
+     ],
+     "rows": [
+      [
+       "Agent 1 → Brain SDK",
+       "Intent = create a PO. Brain ranks graph candidates, selects create_po (the direct-PO edge into the PO node), returns its id + field map.",
+       "LLM (graph ranking)"
+      ],
+      [
+       "Finder",
+       "Locates po_create_direct.json in the database; returns a handle. No JSON loaded into context.",
+       "Deterministic"
+      ],
+      [
+       "Resolver",
+       "Reads only the slot view. Maps {supplier_code: S001}, {quantity: 100}, {item_code: ITEM-100}. Validates S001 against the org unit's supplier master (fires the supplier service). Picks the single create algorithm.",
+       "LLM"
+      ],
+      [
+       "Executioner",
+       "Runs create_po's rule sequence as code, fires the Ramco PO-create API, writes the new PO (Draft/Fresh) back to context via the field map.",
+       "Deterministic"
+      ]
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "The only two LLM touchpoints",
+     "text": "(1) Agent 1's Brain-SDK journey selection (ranking the graph to pick create_po). (2) The Resolver (slot reasoning/validation, algorithm choice, conversing). Everything else — the Finder's locate and the Executioner's algorithm run — is deterministic code. The full journey JSON (197 slots / 146 tools / 493 rules) and the algorithm body never enter the context window."
+    },
+    {
+     "type": "note",
+     "text": "For a composite ask like \"Approve PR#300, then create a PO,\" Agent 1's Brain returns both edges plus the order up front, and the whole two-agent loop repeats per journey — the approved PR's output is field-mapped into context before create_po's guard is checked."
+    }
+   ]
+  },
+  {
+   "id": "agent1",
+   "heading": "Agent 1 and the Brain SDK",
+   "lede": "Agent 1 reads the user's natural-language request and, when it needs a journey, calls the Brain SDK as a tool. The Brain is the journey knowledge graph — it returns the journey (or chain of journeys) for the intent, never user-level decisions.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "Agent 1 owns the conversation but not the graph. When a turn like \"create a PO from PR 4685\" needs a journey, Agent 1 invokes the Brain SDK as a single tool call. The Brain walks its journey knowledge graph, ranks candidates, and hands back exactly what to run — a single journey for a simple ask, or for a composite ask the set of journeys plus their connecting edges, the field map, and the execution order."
+    },
+    {
+     "type": "callout",
+     "tone": "llm",
+     "title": "The one LLM call here",
+     "text": "Journey selection is the Brain's graph-ranking step — an LLM ranks the candidate edges and picks the winner. This is the only place an LLM runs inside Agent 1. Agent 1 itself merely relays that return into context; everything downstream (Finder, Executioner) is deterministic; only the Resolver uses the model again."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Pick the named nodes: the intent names two documents — PO and PR — so both become anchor nodes in the walk.",
+      "Enumerate each node's intra-node journeys: PO has approve_po (Fresh -> Open), amend_po; PR has approve_pr, the journey that drives the PR to Approved.",
+      "Enumerate the inter-node link: create_po_from_pr, the edge that consumes a PR to produce a PO.",
+      "Weight the link highest: because BOTH documents were named, their relationship IS the intent — the connecting edge outranks the intra-node candidates.",
+      "The LLM selects create_po_from_pr from the ranked candidates.",
+      "Attach its guard: PR.state == Approved AND uncovered_qty > 0."
+     ]
+    },
+    {
+     "type": "code",
+     "lang": "json",
+     "text": "// Brain SDK return for \"create a PO from PR 4685\"\n{\n  \"journey\": \"create_po_from_pr\",\n  \"guard\": \"PR.state == 'Approved' && PR.uncovered_qty > 0\",\n  \"nodes\": [\"PR\", \"PO\"]\n}"
+    },
+    {
+     "type": "callout",
+     "tone": "deterministic",
+     "title": "Guards belong to the Brain, not the user",
+     "text": "The guard (PR must be Approved, uncovered_qty > 0) is a STATE precondition the Brain owns and ships with the journey. Whether THIS user may approve PR 4685 is a user-level decision — the Brain never makes it; CHIA's Resolver does."
+    },
+    {
+     "type": "para",
+     "text": "For sequenced requests the Brain returns the whole chain up front, ordered by state transitions. \"Approve PR 4685, then create the PO\" comes back as the approve_pr edge first, then the create_po_from_pr link edge — because the link's guard (PR.state == Approved) only passes after approve_pr has driven the PR to Approved. The Brain also supplies the field map (PR line items, supplier, quantities flow into the PO) so each journey's output feeds the next."
+    },
+    {
+     "type": "note",
+     "text": "Key point: the Brain writes BOTH artifacts — the single journey for one-shot asks, and the multi-journey chaining (journeys + connecting edges + field map + order) for composites. Agent 1 just relays that return into the context window as journey ids, connections, and order — deterministically, never the full JSON."
+    }
+   ]
+  },
+  {
+   "id": "finder",
+   "heading": "Tool 1 — the Finder",
+   "lede": "The Brain hands CHIA a journey name. The Finder's only job is to turn that name into a pointer to the right JSON file in the database — a handle, never the file's contents.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "Agent 1 asked the Brain for a journey and got back a name, say approve_pr or po_create_direct. Every journey lives as a JSON file in the database. The Finder takes that name and locates the matching file — full stop. It is the first of Agent 2's three tools and the cheapest."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Input: the journey name the Brain selected (e.g. po_create_direct for \"Raise a PO on supplier S001\").",
+      "Action: a lookup against the journey database — name/id to record.",
+      "Output: a handle — a path, id, or row reference (e.g. journeys/po_create_direct.json), nothing more."
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "deterministic",
+     "title": "No LLM here",
+     "text": "The Finder is a plain lookup: name in, handle out. No reasoning, no conversation, no model call. Same name always resolves to the same file. This determinism is what makes it safe to run before the expensive Resolver step."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Locate, do not load",
+     "text": "The Finder returns a pointer, not the JSON. The po_create_direct file carries 197 slots, 146 tools, and 493 rules. Pulling that into the context window would blow the budget on a single journey and bury the model in fields it will never touch."
+    },
+    {
+     "type": "para",
+     "text": "This is the context-engineering pivot. If the Finder loaded the file, every downstream advantage collapses — the window fills with the supplier-master tool, the tax-line rules, the budget-check gates, almost none of which a given turn needs. Instead the handle is parked in context, and the next tool decides what thin view to read from it."
+    },
+    {
+     "type": "note",
+     "text": "Handoff to the Resolver: the Finder gives it the file location. The Resolver then reads ONLY the slot view from that location — slot ids, descriptions, and any lookup service to fire (e.g. the supplier service for S001) — never the full 197-slot body."
+    },
+    {
+     "type": "table",
+     "headers": [
+      "Brain says",
+      "Finder returns",
+      "Loaded into context?"
+     ],
+     "rows": [
+      [
+       "approve_pr",
+       "handle to approve_pr.json",
+       "No — handle only"
+      ],
+      [
+       "po_create_direct",
+       "handle to po_create_direct.json",
+       "No — handle only"
+      ],
+      [
+       "fetch_gr (PO #45235 receipt)",
+       "handle to fetch_gr.json",
+       "No — handle only"
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "id": "resolver",
+   "heading": "Tool 2 — the Resolver (the heart)",
+   "lede": "The Resolver is the second of Agent 2's three tools and the place where Chia actually thinks. It is a Python tool that may embed an LLM (Gemini 3 Pro for now) and may converse with the user, and it turns the journey the Finder located into everything the Executioner needs to run deterministically.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "The Finder handed us a file handle, not a file. The Resolver opens just enough of that journey to do its work, then closes it again. Its job is to convert a natural-language request like \"Raise a PO on supplier S001 for 100 units of ITEM-100\" into a structured ledger of facts the downstream algorithm can consume without ever reasoning for itself."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Why this is the heart",
+     "text": "Across Chia's two-agent / three-tool design there are exactly two deep-reasoning surfaces. Agent 1 ranks journeys in the Brain graph. The Resolver does everything else that requires judgment. The Finder only locates; the Executioner is pure deterministic code. So if a request needs intelligence, it almost always needs it here."
+    },
+    {
+     "type": "callout",
+     "tone": "llm",
+     "title": "An LLM on a tight leash",
+     "text": "The Resolver MAY call Gemini 3 Pro, but only over a thin slot view — the slots, their descriptions, and any lookup service to fire. The 197-slot / 146-tool / 493-rule body of the journey is never loaded. The LLM reasons over a few dozen lines, not a few thousand — and only when a turn actually needs judgment (a fuzzy reference, an algorithm pick, an authority call)."
+    },
+    {
+     "type": "para",
+     "text": "The Resolver may also talk to the user. If it cannot fill a required slot — say the user named \"our usual vendor\" instead of S001, or never gave a quantity — it asks. This is the only tool besides Agent 1 that holds a conversation, which is why slot reasoning and disambiguation live here and nowhere else."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Resolution (a) — Slot to value mapping: read the thin slot view and map slot_id to value (exact codes by keyword/regex, fuzzy references by LLM), validating each value against masters via a service call.",
+      "Resolution (b) — Algorithm selection: when one file genuinely holds two algorithms (Bulk-Approve vs Approve-after-full-detail for approve), pick which to run from user intent.",
+      "Resolution (c) — User-authorization: for create-and-approve terminations, call the user-access service to learn the login-granted access level and decide whether this user may approve inline."
+     ]
+    },
+    {
+     "type": "note",
+     "text": "The next two sections detail this. First, Resolution 1 — Slot Resolution: the thin slot view, keyword/regex for exact codes, LLM only for fuzzy references, master-data validation, and surfacing in-journey gates. Then Resolutions 2 and 3 — Algorithm Selection and Authorization: the two-algorithm pick (reserved for approve) and the access-level verdict that diverges the create-and-approve path. This overview just frames why the Resolver is the heart; the deep dives live there."
+    }
+   ]
+  },
+  {
+   "id": "resolver-slots",
+   "heading": "Resolution 1 — slots to values",
+   "lede": "The Resolver's first job is to fill in the journey's slots from what the user already said — without ever loading the full journey JSON. This is the central context-engineering trick: a thin slot view, not a 197-slot file.",
+   "blocks": [
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "The thin slot view",
+     "text": "A Python function reads from the located JSON ONLY three things per slot: the slot_id, its description, and — if the slot is a lookup — which Ramco service to fire to validate it. The 197-slot / 146-tool / 493-rule body is never read into context. The model sees a thin projection of the file, not the file."
+    },
+    {
+     "type": "para",
+     "text": "From the query \"Raise a PO on supplier S001 for 100 units of ITEM-100\", the function maps each token onto a slot in po_create_direct: S001 -> supplier_code, 100 -> quantity, ITEM-100 -> item_code. The result is a slot ledger — slot_id paired with value, plus the validation each value still owes."
+    },
+    {
+     "type": "callout",
+     "tone": "service",
+     "title": "Validation fires a service, not the model",
+     "text": "supplier_code is a lookup slot, so its binding names the supplier service. The Resolver fires it to confirm S001 exists in THIS organization unit's supplier master. item_code is checked the same way against the item master. A code that resolves to nothing is bounced back to the user before the journey ever runs."
+    },
+    {
+     "type": "callout",
+     "tone": "llm",
+     "title": "Keyword first, LLM only for fuzzy",
+     "text": "Match exact codes (S001, ITEM-100, PO #45235) with keyword/regex — it's free and deterministic. Reach for the LLM only when the reference is natural rather than literal: \"our usual vendor\" -> S001, \"6mm SS rod\" -> the item master code. Spend model reasoning on ambiguity, nowhere else."
+    },
+    {
+     "type": "code",
+     "lang": "json",
+     "text": "// thin slot view read from po_create_direct (NOT the full JSON)\n[\n  {\"slot_id\": \"supplier_code\", \"desc\": \"Vendor in OU supplier master\", \"lookup\": \"supplier_service\"},\n  {\"slot_id\": \"item_code\",     \"desc\": \"Item in OU item master\",      \"lookup\": \"item_service\"},\n  {\"slot_id\": \"quantity\",      \"desc\": \"Order qty\",                    \"lookup\": null}\n]\n\n// resolved slot ledger (Resolver output)\n{\n  \"supplier_code\": {\"value\": \"S001\",     \"via\": \"regex\", \"valid\": true,  \"checked_by\": \"supplier_service\"},\n  \"item_code\":     {\"value\": \"ITEM-100\", \"via\": \"regex\", \"valid\": true,  \"checked_by\": \"item_service\"},\n  \"quantity\":      {\"value\": 100,        \"via\": \"regex\", \"valid\": true,  \"checked_by\": null}\n}"
+    },
+    {
+     "type": "callout",
+     "tone": "user",
+     "title": "Surfacing in-journey logic gates (the Brain won't)",
+     "text": "Slot resolution also pulls out decisions that live INSIDE the journey, which the Brain never supplies. For \"Find POs with no linked PR,\" this step surfaces the PR-PO coverage sub-screen: fire its service, land on the screen, and check per-PO whether a PR exists. That predicate is a user-level / in-journey decision — surfaced here so the Executioner can run it deterministically later."
+    },
+    {
+     "type": "note",
+     "text": "Composites surface mid-journey services too: between approve_pr and create_po, the \"Select Standard Supplier\" service call belongs to one specific edge — it's caught and added to the ledger during this resolution, not invented by the Brain."
+    },
+    {
+     "type": "para",
+     "text": "Output of Resolution 1: a slot ledger of slot_id -> value, each with its validation verdict, plus any surfaced in-journey gates and user-level decisions. That ledger — not the journey JSON — is what enters the context window and feeds the next two resolutions."
+    }
+   ]
+  },
+  {
+   "id": "resolver-algo-auth",
+   "heading": "Resolutions 2 and 3 — algorithm and authorization",
+   "lede": "The Brain owns nodes, edges, and guards — but it deliberately stops at the user. It never decides which algorithm a person meant or whether a person is allowed to act. The Resolver closes those two gaps before the Executioner runs anything.",
+   "blocks": [
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "The dividing line",
+     "text": "The Brain selects the journey and attaches its guard (PO.state == Fresh). It does NOT make user-level decisions. Resolutions 2 and 3 are exactly those user-level decisions — algorithm choice and authorization — resolved inside Chia, not the Brain."
+    },
+    {
+     "type": "para",
+     "text": "Resolution 2 — ALGORITHM SELECTION. One journey file can hold more than one algorithm. The canonical case is approve_po: the Brain hands over a single approve file that already contains both algorithms — Bulk-Approve (clear POs by number, no line review) and Approve-after-full-detail (open each PO, review lines, tax, and budget). Both are in hand before Chia speaks. The file is loaded; the choice is not yet made."
+    },
+    {
+     "type": "callout",
+     "tone": "user",
+     "title": "User intent picks the path",
+     "text": "\"Approve PO 8801\" could mean either. The Resolver may ask: \"Bulk-approve by number, or open it and review the lines first?\" The user's answer selects the algorithm. Intent — not the Brain — decides."
+    },
+    {
+     "type": "para",
+     "text": "Resolution 3 — USER-AUTHORIZATION. This fires on create-and-approve-style terminations. Take \"Create a PO on S001 for 100 units of ITEM-100 and approve it.\" Whether the user may approve depends on their access level, and Chia does not inherently know it — the guard (PO must be Fresh) is satisfiable, but the person may not hold approval authority."
+    },
+    {
+     "type": "callout",
+     "tone": "service",
+     "title": "Call the user-access service",
+     "text": "The Resolver calls the user-access service — the access granted to this user at login — to learn their authority level. It surfaces the verdict explicitly, because nothing upstream carried it."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Authorized to approve → fire create-and-approve INLINE; the approve journey is never separately loaded.",
+      "Not authorized → diverge: create the PO (Fresh), then route approval to someone who holds the authority, or load the standalone approve journey for a different actor.",
+      "The verdict is the switch that picks the diverging path — surfaced here, not guessed by the Executioner."
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "deterministic",
+     "title": "What ships to the Executioner",
+     "text": "Resolver output gains two fields: chosen_algorithm (e.g. bulk_approve) and authorization_verdict (e.g. may_approve = true). The deterministic Executioner reads these as plain values and runs the matching algorithm — it never reasons about intent or access itself."
+    },
+    {
+     "type": "note",
+     "text": "Both resolutions trace to Brain doc disambiguations: type 1 (differing intent → two algorithms in one file) and type 2 (user convenience → one algorithm + termination criterion gated on authorization). The Brain supplies the file; Chia resolves the human."
+    }
+   ]
+  },
+  {
+   "id": "executioner",
+   "heading": "Tool 3 — the deterministic Executioner",
+   "lede": "The Resolver hands off a filled slot ledger, a chosen algorithm, and an authorization verdict. The Executioner takes it from there — running the journey's rules to completion with zero LLM involvement, then firing the Ramco services.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "The Executioner is the last of Agent 2's three tools and the only one with no model in it. The Finder located the journey file; the Resolver filled the slots and picked the algorithm. The Executioner now locates that algorithm inside the journey and runs it step by step — a flat sequence of rules executed as ordinary code."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Is the algorithm the tool? Yes.",
+     "text": "The algorithm is invoked as a deterministic tool call, not loaded into the context window as text. The LLM never reads the rule list. \"The algorithm itself is the tool\": it runs as code outside the window, the same way the Finder's lookup runs as code. There is nothing for a model to reason over — the rules just execute."
+    },
+    {
+     "type": "para",
+     "text": "Concretely, take Goods Receipt for PO #45235 (use case 4). The Resolver produced the ledger {po_no: 45235, item: M-001, qty: 700, quality: OK}. The approve algorithm is, say, 493 rules across the create_freeze_receipt → freeze_acceptance → freeze_movement steps. The Executioner walks that list — validate qty against the PO's open quantity, set quality flag, sequence the freeze — none of which ever enters the context."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Locate the algorithm for the chosen journey (e.g. freeze-receipt for GR, bulk-approve for an approval).",
+      "Run each rule as code, in order — deterministic, no model, no branching prompt.",
+      "Write only the updated slots back into context as they change (e.g. receipt_id, freeze_status).",
+      "Fire the Ramco services last — CreatePO3.0, the GR freeze-movement API — and complete the journey.",
+      "Add the journey output to context per the field map, then pass it to the next journey."
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "deterministic",
+     "text": "Determinism is the whole point. A 197-slot / 146-tool / 493-rule body never touches the window. The same input always yields the same firing sequence, so the journey is replayable, auditable, and debuggable as code — not as a non-deterministic generation."
+    },
+    {
+     "type": "callout",
+     "tone": "service",
+     "text": "Service calls are the journey's exit. After the rules settle the slots, the Executioner fires the actual Ramco APIs — the PO is raised, the goods are moved to inventory — and only the API result, mapped through the field map, returns to context."
+    },
+    {
+     "type": "note",
+     "text": "Why the window stays small: the only tokens the Executioner contributes are the changed slot values and the field-mapped output. The rule list — by far the largest artifact — is executed, not read. In a composite chain (approve_pr → create_po → approve_po), each leg's Executioner emits a thin output that becomes the next leg's input, so context grows by ledgers, never by algorithm bodies."
+    }
+   ]
+  },
+  {
+   "id": "composite",
+   "heading": "Composite journeys",
+   "lede": "When a request spans more than one document, the Brain doesn't return a single journey — it returns the whole chain: each journey, the field map between them, and the order. Every journey in the chain then runs the full Agent 1 + Agent 2 framework on its own.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "Take \"Approve PR 4685 and create a PO with the standard supplier; payment terms 30 days; 5% discount if delivered within 2 weeks.\" This is not one journey. The Brain ranks the graph, sees two named documents (PR, PO) plus an inter-node link, and returns a sequence — not a blob."
+    },
+    {
+     "type": "callout",
+     "tone": "llm",
+     "title": "What the Brain hands back",
+     "text": "journey1 = approve_pr (+ field map), journey2 = create_po (+ field map), journey3 = approve_po, and the ORDER. It also returns the connecting edges and the mid-journey service call. The Brain sequences by state transition; it does NOT run anything."
+    },
+    {
+     "type": "list",
+     "items": [
+      "approve_pr — drives PR 4685 from Fresh to Approved.",
+      "Select Standard Supplier — a service call fired MID-journey, between approve_pr and create_po, to resolve the supplier the PO will sit on.",
+      "create_po — builds the PO with payment terms 30 days and the conditional 5% early-delivery discount.",
+      "approve_po — drives the new PO from Fresh to Open."
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "service",
+     "title": "Select Standard Supplier is in-journey",
+     "text": "The Brain does not supply this. The Resolver for create_po surfaces it: a middle screen needs a service call to pick the standard supplier before PO lines can be built. It's a per-journey, user-level resolution, so it lives in the Resolver — not the Brain's graph."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Guards enforce the order",
+     "text": "The PR->PO link carries guard PR.state == Approved AND uncovered_qty > 0. So create_po cannot start until approve_pr has actually moved PR 4685 to Approved. Sequencing is not a suggestion — the guard blocks the link until the prior journey's state transition lands."
+    },
+    {
+     "type": "para",
+     "text": "Each journey runs the framework fresh. Agent 1 already has the chain from the Brain, so per journey: Finder locates the JSON, Resolver builds the slot ledger (and surfaces Select Standard Supplier, the discount condition, the approver's authorization), Executioner runs the algorithm deterministically and fires the Ramco APIs."
+    },
+    {
+     "type": "callout",
+     "tone": "deterministic",
+     "title": "The field map carries values forward",
+     "text": "Each journey's output is added to context per the field map, then mapped into the next journey's slots. The user re-enters nothing."
+    },
+    {
+     "type": "table",
+     "headers": [
+      "From journey1 (approve_pr)",
+      "Maps to journey2 (create_po) slot"
+     ],
+     "rows": [
+      [
+       "pr_no = 4685",
+       "prcov_pr_no"
+      ],
+      [
+       "standard supplier (from service call)",
+       "supplier_code"
+      ],
+      [
+       "PR item lines",
+       "PO lines (item_code, quantity)"
+      ]
+     ]
+    },
+    {
+     "type": "note",
+     "text": "The full journey JSONs are never co-loaded. At any moment the context holds only the active journey's slot ledger plus the field-mapped handoffs — the chain stays small even across four steps."
+    }
+   ]
+  },
+  {
+   "id": "context-window",
+   "heading": "The Chia context window",
+   "lede": "Context engineering is the whole game: the window holds only the minimum the LLM needs to reason, and the heavy artifacts — the full journey JSON and the algorithm body — stay out entirely.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "Think of the window as a ledger that grows in a fixed order as a request flows through Chia. Take \"Approve PR 4685 and create a PO with the standard supplier, 30-day terms, 5% discount if delivered in 2 weeks.\" Each stage writes a thin, named entry — never a blob."
+    },
+    {
+     "type": "table",
+     "headers": [
+      "What's in context",
+      "Concrete entry for PR 4685 -> PO"
+     ],
+     "rows": [
+      [
+       "System frame",
+       "Chia's role, tool contract, formatting rules — static."
+      ],
+      [
+       "Conversation / user turns",
+       "The user's raw text + any Resolver clarifications (\"which supplier is standard?\")."
+      ],
+      [
+       "Memory",
+       "Long-term: cached access level for this user, \"standard supplier\" -> S001. Short-term: this session's turns."
+      ],
+      [
+       "Brain return",
+       "Journey ids approve_pr + create_po, the connecting PR->PO link edge, field map, and the order — NOT the JSON."
+      ],
+      [
+       "Resolver outputs",
+       "Slot ledger {pr_no:4685, payment_terms:30, discount:5%, deliver_within:2wk}; chosen algorithm; authorization verdict."
+      ],
+      [
+       "Executioner slot updates",
+       "Running slot writes as approve_pr then create_po execute step by step."
+      ],
+      [
+       "Field-mapped journey outputs",
+       "approve_pr emits pr_status:Approved + pr_no, mapped into create_po's input slots."
+      ]
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Kept out of context, on purpose",
+     "text": "The full journey JSON (197 slots / 146 tools / 493 rules) and the algorithm body never enter the window. The Finder returns a handle, the Resolver reads only a thin slot view, and the Executioner runs the rule list as code — a tool call outside the window."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Brain return is ids + connections + field map + order — the graph result, not the document it points to.",
+      "Resolver writes a slot ledger plus an algorithm choice and an authorization verdict — three small artifacts, not the file it parsed.",
+      "Executioner streams slot updates and final Ramco API results back in; the 493 rules it followed are never seen by the LLM."
+     ]
+    },
+    {
+     "type": "para",
+     "text": "The figure shows this as two stacked lanes. The top lane — system frame, turns, memory, Brain return, Resolver outputs, Executioner updates, field-mapped outputs — sits inside the context box and is what the LLM ever reads. Below it, a separate \"database / code\" lane holds the full JSON and the algorithm body, joined to the box only by thin arrows (Finder handle, slot-view read, tool-call execution). The mass lives outside; only handles cross the boundary."
+    },
+    {
+     "type": "note",
+     "text": "Contrast this with the naive all-in-context build from section 01 — every rule in the window, every turn. Here the window stays small and rule execution runs as deterministic code, so the same input always yields the same PO."
+    }
+   ]
+  },
+  {
+   "id": "memory",
+   "heading": "A memory design for Chia",
+   "lede": "Chia needs memory because the Resolver converses and the same multi-journey asks recur. Split it into two tiers: an ephemeral scratchpad scoped to one journey/session, and a durable per-user store that survives across sessions.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "The split tracks a classic distinction. Episodic memory is what happened in this session — the turns of this conversation and the slots resolved so far. Semantic memory is durable fact: who this user is, what 'our usual vendor' means, which journey chains we have already assembled. Episodic is cheap to throw away; semantic is the asset you keep."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Two tiers",
+     "text": "Short-term working memory = the slot ledger + conversation turns for THIS journey/session (episodic, ephemeral). Long-term memory = a per-user profile + a skill/journey cache keyed by intent (semantic, durable). The Resolver reads and writes the scratchpad every turn; it consults long-term memory to skip work it has done before."
+    },
+    {
+     "type": "para",
+     "text": "Short-term is the Executioner's running slot ledger plus the turns inside one session. For 'Receive 700 units of M-001 for PO #45235', the ledger {po_no:45235, item:M-001, qty:700, quality:OK} lives here while the four GR steps run, then is discarded once the journey completes. Nothing in this tier is worth persisting — it is fully reconstructable from the conversation."
+    },
+    {
+     "type": "list",
+     "items": [
+      "Per-user profile (durable): cached access level from the user-access service — so create-and-approve does not re-call the service every time to learn the user may approve.",
+      "Disambiguation preferences (durable): 'our usual vendor' -> S001, 'the SS rod' -> ITEM-100, learned supplier/item shorthands per user and org unit.",
+      "Skill cache (durable, shared): resolved composite chains keyed by intent — e.g. 'approve PR then create PO with standard supplier' -> [approve_pr -> select_standard_supplier -> create_po -> approve_po] with its field map and order."
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "service",
+     "title": "Cache the access level, but with a TTL",
+     "text": "The access level comes from the user-access service at login. Cache it in the profile so the Resolver's authorization resolution is instant — but expire it (e.g. per session, or on a short TTL), because grants change. A stale 'may approve' is a real authorization bug, so treat this cache as a hint that the service can override, not a substitute for it."
+    },
+    {
+     "type": "table",
+     "headers": [
+      "Item",
+      "Tier",
+      "Persist?"
+     ],
+     "rows": [
+      [
+       "Slot ledger for PO #45235",
+       "Short-term",
+       "Discard at journey end"
+      ],
+      [
+       "Conversation turns this session",
+       "Short-term",
+       "Discard at session end"
+      ],
+      [
+       "User access level",
+       "Long-term",
+       "Persist with TTL"
+      ],
+      [
+       "'our usual vendor' -> S001",
+       "Long-term",
+       "Persist"
+      ],
+      [
+       "Resolved approve_pr->create_po chain",
+       "Long-term (shared)",
+       "Persist, version-keyed"
+      ]
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "llm",
+     "title": "Brain version invalidates the skill cache",
+     "text": "The skill cache holds chains the Brain assembled — journeys, connecting edges, field maps, order. The Brain owns nodes/edges/guards, so when it changes them the cached chain may be wrong. Stamp every cached skill with the Brain graph version it was built from, and key entries on (intent, brain_version). On a Brain version bump, entries built against the old version no longer match and the next ask re-resolves through the Brain. The per-user profile (access, vendor shorthands) is independent of Brain version and is NOT invalidated by it."
+    },
+    {
+     "type": "note",
+     "text": "Net rule: discard everything reconstructable from the conversation (the slot ledger, the turns); persist only what is expensive to recompute or learned over time (access level, disambiguation shorthands, resolved chains). Guard the access cache with a TTL and the skill cache with the Brain version."
+    }
+   ]
+  },
+  {
+   "id": "state-as-tool",
+   "heading": "Session state as a tool — the handoff",
+   "lede": "Journeys never hand values to each other directly. They meet on one shared slot ledger, and the next journey reads what it needs through a single read-only tool — a thin window over session state, never the whole ledger.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "The channel between two journeys is the ledger itself. Journey 1's output is the slots it wrote; Journey 2's input is the slots it reads. Same conv_id, same session state (②). There is no pipe between journeys and no return value passed across — they converge on shared slot_ids."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "The handoff is an edge, not a return value",
+     "text": "The transition fetch_po → approve_po carries a small, static contract: needs — the exact slot_ids the next journey reads — and an entry_guard, a declarative predicate over those slots. It is authored at design time. The model derives nothing at the seam; it only names the target journey."
+    },
+    {
+     "type": "callout",
+     "tone": "llm",
+     "title": "What the model does — and doesn't",
+     "text": "The model selects WHICH (the target journey, or for an open question a json-path); code decides WHETHER (runs the guard). The model never computes the verdict, and a hallucinated “it's allowed” has no path to flip the gate."
+    },
+    {
+     "type": "para",
+     "text": "The tool is a read-only window over ②. get_slots(needs) looks up only those ids in the ledger and returns {value, source, status} for each — a thin view. It never returns the 197-slot ledger, the journey JSON, or the blob wholesale. conv_id is injected by the orchestrator, not chosen by the model, so a journey can never read another conversation's state."
+    },
+    {
+     "type": "callout",
+     "tone": "service",
+     "title": "Unknown API shape → promote + blob",
+     "text": "FetchPO's response shape isn't fully known at design time. A field-map promotes the fields you gate on (supplier_type, po_id) into named slots; the entire response is kept in one blob slot, po_raw. You don't model every field — promote what you gate on, blob the rest."
+    },
+    {
+     "type": "code",
+     "lang": "python",
+     "text": "# the handoff — a static edge on the journey graph\nhandoff = {\n  \"from\": \"fetch_po\", \"to\": \"approve_po\",\n  \"kind\": \"map\",\n  \"needs\": [\"supplier_type\", \"po_id\"],\n  \"entry_guard\": {\n    \"slot\": \"supplier_type\", \"op\": \"in\",\n    \"allowed\": [\"STRATEGIC\", \"PREFERRED\", \"CONTRACTED\"],\n    \"on_missing\": \"fail_closed\"\n  }\n}\n\n# at the seam — the model echoes needs into ONE tool call\nview = get_slots(needs = handoff[\"needs\"])      # thin read of ② — only these ids\n# -> {\"supplier_type\": {\"value\":\"STRATEGIC\",\"source\":\"field-map\",\"status\":\"filled\"},\n#     \"po_id\":         {\"value\":\"PO-000457\",\"source\":\"field-map\",\"status\":\"filled\"}}\n\n# CODE decides — never the model\ns = view.get(\"supplier_type\")\nif not s or s[\"status\"] != \"filled\":\n    deny(\"fail_closed\")                         # missing => never approve\nelif s[\"value\"] in handoff[\"entry_guard\"][\"allowed\"]:\n    fire(\"approve_po\")                          # gate open\nelse:\n    deny(\"supplier_type not allowed\")"
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Fail closed",
+     "text": "If the gating slot is missing, empty, or status ≠ filled, the gate denies — approve_po never fires on missing data. Because the gate reads a named, field-mapped slot (not the raw blob), a garbled FetchPO response that didn't populate supplier_type leaves it missing and therefore denies, rather than silently approving."
+    },
+    {
+     "type": "para",
+     "text": "For an open runtime question about a field that was never promoted, the Resolver maps the utterance to a json-path into po_raw (e.g. po_raw$.POHedSupplierCategory). The path result is promoted back into the ledger so every writer converges on one source, and the same deterministic guard runs the comparison."
+    }
+   ]
+  },
+  {
+   "id": "context-switching",
+   "heading": "When the user switches mid-journey",
+   "lede": "Mid-slot-fill, a user can change their mind — “forget that, show me invoice 4471.” The contexts don't carry over — each journey gets its own — but the session does. That shared session, plus a journey stack and a cursor, is how the half-filled journey survives and is resumed.",
+   "blocks": [
+    {
+     "type": "para",
+     "text": "The Resolver is mid-question, collecting a slot, when the user goes off-script. Something has to decide what just happened: is this still this journey, a correction to an earlier slot, a passing question, a switch to a different journey, or a cancel?"
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Routing is a per-turn concern — not the Resolver's job",
+     "text": "Brain-select runs as a front gate on every inbound message, before the Resolver sees it. Don't bolt journey-selection onto the Resolver — that makes it mis-fire switches on every clarifying aside. Give the Resolver only an “escape” signal that hands a message back to the Brain; the Brain owns re-routing."
+    },
+    {
+     "type": "para",
+     "text": "Two journeys, four agents, one session. Each journey runs its own agents over their own private contexts — Agent 1 & 2 drive the PO, Agent 3 & 4 drive the invoice. Those context windows (①) are never shared; when a journey is parked or ends, its context is simply discarded. What is shared is the session state (②): every agent reads and writes the one store keyed by conv_id. That single shared store — not the contexts — is the only channel between the journeys."
+    },
+    {
+     "type": "table",
+     "headers": [
+      "Classification",
+      "What it means",
+      "What happens to the context"
+     ],
+     "rows": [
+      [
+       "CONTINUE",
+       "Answers / relates to the pending slot",
+       "Stay in Journey A · the Resolver writes the slot"
+      ],
+      [
+       "CORRECT",
+       "Fixes an earlier slot (“V1004, not V1003”)",
+       "Stay in A · the Resolver overwrites that slot"
+      ],
+      [
+       "DIGRESS",
+       "A question, still within the journey",
+       "Answer it, then re-ask the pending slot · ledger unchanged"
+      ],
+      [
+       "SWITCH",
+       "A different journey entirely",
+       "Persist A as a suspended frame in ② · the Brain selects B · fresh agents + context"
+      ],
+      [
+       "ABANDON",
+       "Cancel the whole thing",
+       "Confirm · persist or drop A’s frame per policy"
+      ]
+     ]
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "Nothing is lost — the worker writes into the shared session as it goes",
+     "text": "The worker doesn't hold state only in its context. As it fills slots it writes the ledger into session state (②), keyed by conv_id. So when the context window is discarded on a switch, the work survives — it was already in ②, the shared store every agent touches."
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "How we know to come back — the journey stack + a cursor",
+     "text": "On a switch the worker persists a suspended frame: the partial ledger plus a cursor marking the pending slot (need_by). The session keeps a journey stack of these frames. When Journey 2 finishes — or the user says “back to that PO” — the orchestrator sees Journey 1 still on the stack: that non-empty stack is how it knows to return. It pops the frame, rebuilds a brand-new context from it, and the cursor says exactly where to resume. The contexts were never shared; only the session was."
+    },
+    {
+     "type": "code",
+     "lang": "python",
+     "text": "def handle_turn(conv_id, user_msg):\n    state  = load_session(conv_id)             # ② shared store, keyed by conv_id\n    active = state.journey_cursor              # e.g. create_po, mid slot-fill\n\n    intent = brain.route(user_msg, active, state.ledger)   # front gate — selection only\n\n    if intent.kind in (\"CONTINUE\", \"CORRECT\", \"DIGRESS\"):\n        resolver.handle(active, user_msg, state)           # stay · write slots into ②\n\n    elif intent.kind in (\"SWITCH\", \"ABANDON\"):\n        state.stack.push({                     # persist a SUSPENDED FRAME into ②\n            \"journey\": active.id,\n            \"ledger\":  active.ledger,          # supplier_code=S001, …  (already in ②)\n            \"cursor\":  active.pending_slot,    # need_by   <- where to resume\n            \"status\":  \"suspended\",\n        })\n        if intent.kind == \"SWITCH\":\n            new = brain.select(user_msg)       # Agents 3/4 — fresh context, SAME ②\n            state.journey_cursor = new\n            resolver.handle(new, user_msg, state)\n\n    save_session(conv_id, state)               # ② persists across the switch\n\n\ndef resume_if_pending(conv_id):                # Journey 2 finished / user asked to go back\n    state = load_session(conv_id)\n    if state.stack:                            # non-empty stack => we must return to J1\n        frame  = state.stack.pop()\n        active = rebuild_context(frame)        # brand-new window, built FROM ②\n        active.cursor = frame[\"cursor\"]        # continue exactly at need_by\n        state.journey_cursor = active\n        save_session(conv_id, state)"
+    },
+    {
+     "type": "callout",
+     "tone": "key",
+     "title": "When is state discarded? — four different lifetimes",
+     "text": "These are easy to conflate. (1) A context window (①) is discarded after each model call — instantly, always. (2) A journey's working slots are retired when THAT journey completes: the Executioner fires, the result is returned, the frame is marked DONE and its slots cleared. (3) A suspended frame on the stack lives until it is resumed (popped), explicitly abandoned, or expires by TTL. (4) The whole session ② (keyed by conv_id) is discarded only when the conversation ends — Redis idle-TTL or an explicit close; the DB copy is kept for audit, then purged on a retention schedule. So Journey 2 finishing discards only its own context and working slots — the session survives, because Journey 1 is still suspended on the stack."
+    },
+    {
+     "type": "callout",
+     "tone": "llm",
+     "title": "What stays in the LLM, and what doesn't",
+     "text": "The Brain classifies the turn (CONTINUE / CORRECT / DIGRESS / SWITCH / ABANDON) — selection only. Persisting the frame, the stack, the cursor, suspend/resume — all deterministic code over ②. And only the active journey's thin slice is ever projected into a context window; suspended journeys live entirely in ②."
+    }
+   ]
+  }
+ ],
+ "journeys": [
+  {
+   "id": "stainless",
+   "title": "Stainless steel sourcing",
+   "kind": "chain",
+   "userQuery": "Source 1000 units of 6mm stainless steel rod from Vikram Metals, delivery in 2 weeks",
+   "summary": "The Brain returns an ordered chain (fetch_pr → create_po → approve_po). Chia runs the full Finder → Resolver → Executioner loop once per journey. The Resolver fires the supplier service to validate Vikram Metals before the Executioner ever runs create_po.",
+   "brainReturn": "Ordered chain fetch_pr → create_po → approve_po, with STATE guards (approve_po guard: PO.state == Fresh), the field map carrying the PR's item/qty/supplier into the PO, and the create_po termination. IDs + connections + order only — no supplier or quantity validation (that is Resolver work).",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey 1 · fetch_pr",
+     "agent2": true
+    },
+    {
+     "key": "j2",
+     "title": "Journey 2 · create_po",
+     "agent2": true,
+     "handoff": {
+      "kind": "map",
+      "text": "into create_po: item · quantity · supplier (from the PR lines)"
+     }
+    },
+    {
+     "key": "j3",
+     "title": "Journey 3 · approve_po",
+     "agent2": true,
+     "handoff": {
+      "kind": "map",
+      "text": "into approve_po: po_no  (via the create_po termination)"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Ranks candidate edges; returns the ordered chain fetch_pr → create_po → approve_po with their guards, the field map and the create_po termination. No validation.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates fetch_pr.json and returns a handle — the file is never loaded into context.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Reads the thin slot view and resolves which requisition to read (by item + supplier). No service fired here.",
+     "uses": "thin slot view",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Runs fetch_pr as deterministic code, firing the Ramco PR-fetch service to read the requisition's item lines and quantities. The output is field-mapped into context for create_po.",
+     "uses": "fetch_pr algorithm + PR-fetch service",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Finder",
+     "text": "Locates create_po.json (structured like po_create_direct); returns a handle, no load.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Resolver",
+     "text": "Reads ONLY the thin slot view. Maps {item_code: 6mm SS rod, quantity: 1000, supplier_code: Vikram Metals, need_by: +2 weeks}. Exact codes match by keyword; 'Vikram Metals' is a friendly name, so the LLM resolves it to a code. FIRES the supplier service to validate the supplier exists in the OU. Picks the create_po algorithm. Emits the slot ledger.",
+     "uses": "thin slot view + supplier service + Gemini 3 Pro",
+     "llm": true
+    },
+    {
+     "group": "j2",
+     "actor": "Executioner",
+     "text": "Takes the slot ledger and runs create_po as deterministic code, firing the CreatePO service. The PO is minted in state Fresh.",
+     "uses": "create_po algorithm + CreatePO service",
+     "llm": false
+    },
+    {
+     "group": "j3",
+     "actor": "Finder",
+     "text": "Locates approve_po.json; returns a handle.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j3",
+     "actor": "Resolver",
+     "text": "Authorization (resolution c): fires the user-access service to learn the user's access level — may this user approve? The Brain never decides this.",
+     "uses": "user-access service",
+     "llm": true
+    },
+    {
+     "group": "j3",
+     "actor": "Executioner",
+     "text": "Runs approve_po as deterministic code, firing ApprovePO. Guard PO.state == Fresh holds, so the PO transitions Fresh → Open.",
+     "uses": "approve_po algorithm + ApprovePO service",
+     "llm": false
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “source 1000× 6mm SS rod from Vikram, deliver +2wk”",
+      "brain plan: fetch_pr → create_po → approve_po (+ field map + guards)"
+     ]
+    },
+    {
+     "step": "J1 · Resolver",
+     "add": [
+      "slots(fetch_pr): requisition = the 6mm-SS-rod PR"
+     ]
+    },
+    {
+     "step": "J1 · Executioner fetches the PR",
+     "add": [
+      "fetched: PR lines — item = 6mm SS rod, supplier = Vikram Metals"
+     ]
+    },
+    {
+     "step": "J2 · Resolver maps + validates supplier",
+     "add": [
+      "slots(create_po): item_code, quantity = 1000, supplier_code = S-VIK ✓ validated, need_by = +2wk"
+     ]
+    },
+    {
+     "step": "J2 · Executioner fires CreatePO",
+     "add": [
+      "po_no = PO-88012 (state Fresh)"
+     ]
+    },
+    {
+     "step": "J3 · Resolver authorizes",
+     "add": [
+      "auth: can_approve = yes"
+     ]
+    },
+    {
+     "step": "J3 · Executioner fires ApprovePO",
+     "add": [
+      "po state: Fresh → Open (approved)"
+     ]
+    }
+   ],
+   "contextNote": "Each journey's field-mapped output (PR lines → PO slots → po_no) is threaded into the next. The 197-slot JSON bodies and the algorithm rule-lists never enter context.",
+   "takeaway": "One ordered chain; the per-journey loop is always Finder → Resolver → Executioner, and the Resolver fires the supplier validation before the Executioner runs create_po."
+  },
+  {
+   "id": "pr-po-composite",
+   "title": "PR approval then PO creation (composite)",
+   "kind": "composite",
+   "userQuery": "Approve PR 4685 and create PO with standard supplier; payment terms 30 days; 5% discount if delivered within 2 weeks",
+   "summary": "A composite. Agent 1 relays once; the Brain returns the ordered chain approve_pr → create_po → approve_po plus the PR→PO field map and the guard. The Resolver — not a standalone API step — FIRES the 'Select Standard Supplier' service the Brain did not supply, and authorization gates the final approve.",
+   "brainReturn": "Ordered chain approve_pr → create_po → approve_po with the PR→PO field map, the guard (PR 4685 must reach Approved before the PR→PO link fires) and the create_po termination. The Brain does NOT supply the 'standard supplier' service or any validation — those are Chia's to surface in the Resolver.",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey 1 · approve_pr",
+     "agent2": true
+    },
+    {
+     "key": "j2",
+     "title": "Journey 2 · create_po",
+     "agent2": true,
+     "handoff": {
+      "kind": "map",
+      "text": "into create_po: pr_no → prcov_pr_no · supplier_code · item lines  (PR_to_PO map)"
+     }
+    },
+    {
+     "key": "j3",
+     "title": "Journey 3 · approve_po",
+     "agent2": true,
+     "handoff": {
+      "kind": "map",
+      "text": "into approve_po: po_no  (via the create_po termination)"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Both PR and PO are named. Returns the ordered chain approve_pr → create_po → approve_po with the PR→PO field map, the guard and the create_po termination. It does NOT supply the 'standard supplier' service or any validation.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates approve_pr.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Maps pr_no = 4685 (exact match, keyword). Single algorithm, so no algorithm choice. Emits the slot ledger.",
+     "uses": "thin slot view",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Runs approve_pr as deterministic code, firing the ApprovePR service. PR 4685 → Approved, so the PR→PO link's guard now passes.",
+     "uses": "approve_pr algorithm + ApprovePR service",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Finder",
+     "text": "Locates create_po.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Resolver",
+     "text": "The heart of this composite. Pre-fills PO slots from the PR field map (supplier, lines). Maps payment_terms = 30 days and the '5% if delivered within 2 weeks' discount as a TERM/slot value — not control flow. SURFACES the mid-chain 'Select Standard Supplier' step the Brain did not supply and FIRES the standard-supplier service (ramco_pocrmn_ser_sup / supplier_help) to resolve and validate the standard supplier and cascade its defaults. Picks the create_po algorithm. Emits the slot ledger.",
+     "uses": "thin slot view + Standard-Supplier service + supplier service",
+     "llm": true
+    },
+    {
+     "group": "j2",
+     "actor": "Executioner",
+     "text": "Runs create_po as deterministic code with the resolved slots, firing CreatePO. PO minted in Fresh.",
+     "uses": "create_po algorithm + CreatePO service",
+     "llm": false
+    },
+    {
+     "group": "j3",
+     "actor": "Finder",
+     "text": "Locates approve_po.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j3",
+     "actor": "Resolver",
+     "text": "Authorization (resolution c): at the create_po termination, fires the user-access service — is this user allowed to approve? If yes, 'approve now' runs create-and-approve inline.",
+     "uses": "user-access service",
+     "llm": true
+    },
+    {
+     "group": "j3",
+     "actor": "Executioner",
+     "text": "Runs approve_po as deterministic code, firing ApprovePO. PO Fresh → Open.",
+     "uses": "approve_po algorithm + ApprovePO service",
+     "llm": false
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “approve PR 4685, create PO w/ standard supplier, 30-day terms, 5% if ≤2wk”",
+      "brain plan: approve_pr → create_po → approve_po (+ PR→PO map + guard)"
+     ]
+    },
+    {
+     "step": "J1 · Resolver",
+     "add": [
+      "slots(approve_pr): pr_no = 4685"
+     ]
+    },
+    {
+     "step": "J1 · Executioner fires ApprovePR",
+     "add": [
+      "pr 4685: → Approved",
+      "fetched: PR supplier + line items"
+     ]
+    },
+    {
+     "step": "field-map handoff → create_po",
+     "add": [
+      "mapped: prcov_pr_no = 4685 · supplier · lines"
+     ]
+    },
+    {
+     "step": "J2 · Resolver (fires standard-supplier)",
+     "add": [
+      "slots(create_po): lines (from PR), payment_terms = 30 days, discount = 5% if ≤2wk",
+      "standard supplier = S-STD ✓ (supplier service fired)"
+     ]
+    },
+    {
+     "step": "J2 · Executioner fires CreatePO",
+     "add": [
+      "po_no = PO-90233 (state Fresh)"
+     ]
+    },
+    {
+     "step": "J3 · Resolver authorizes",
+     "add": [
+      "auth: can_approve = yes → approve inline"
+     ]
+    },
+    {
+     "step": "J3 · Executioner fires ApprovePO",
+     "add": [
+      "po state: Fresh → Open"
+     ]
+    }
+   ],
+   "contextNote": "The PR's number, supplier and lines are field-mapped into the PO so the user re-enters nothing. The standard-supplier resolution and the authorization both happen inside the Resolver — never in the Brain.",
+   "takeaway": "In a composite, Agent 2 runs once per journey. The Resolver FIRES the standard-supplier service (it is resolution work), and it must run before the Executioner."
+  },
+  {
+   "id": "invoice-po",
+   "title": "Invoice to PO lookup (inquiry)",
+   "kind": "read-chain",
+   "userQuery": "Pull PO details for invoice #4026",
+   "summary": "A read-only chain fetch_invoice → fetch_po. Both Resolvers are deterministic (exact codes); the only LLM is the Brain's journey selection.",
+   "brainReturn": "Read-only chain fetch_invoice → fetch_po (the linked PO). IDs + order only.",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey 1 · fetch_invoice",
+     "agent2": true
+    },
+    {
+     "key": "j2",
+     "title": "Journey 2 · fetch_po",
+     "agent2": true,
+     "handoff": {
+      "kind": "map",
+      "text": "into fetch_po: the linked po_no extracted from the invoice"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Returns the read-only chain fetch_invoice → fetch_po (the linked PO). IDs + order only.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates fetch_invoice.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Maps invoice_no = 4026 by keyword/regex — an exact code, so NO model call and no question asked.",
+     "uses": "thin slot view",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Runs fetch_invoice as code, firing the invoice-fetch service; reads the invoice and extracts the linked po_no, which is field-mapped into context.",
+     "uses": "fetch_invoice algorithm + invoice-fetch service",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Finder",
+     "text": "Locates fetch_po.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Resolver",
+     "text": "Takes po_no from the field map (deterministic) — nothing to reason about.",
+     "uses": "thin slot view",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Executioner",
+     "text": "Runs fetch_po as code, firing the PO-fetch service; returns supplier, items, qty and value for presentation.",
+     "uses": "fetch_po algorithm + PO-fetch service",
+     "llm": false
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “pull PO details for invoice #4026”",
+      "brain plan: fetch_invoice → fetch_po"
+     ]
+    },
+    {
+     "step": "J1 · Resolver",
+     "add": [
+      "slots(fetch_invoice): invoice_no = 4026"
+     ]
+    },
+    {
+     "step": "J1 · Executioner",
+     "add": [
+      "fetched: invoice 4026 — linked po_no = PO-45110"
+     ]
+    },
+    {
+     "step": "field-map handoff → fetch_po",
+     "add": [
+      "mapped: po_no = PO-45110"
+     ]
+    },
+    {
+     "step": "J2 · Executioner",
+     "add": [
+      "fetched: PO-45110 — supplier, items, qty, value"
+     ]
+    }
+   ],
+   "contextNote": "The linked po_no is the only thing handed from journey 1 to journey 2 — a clean field-map. No commit, almost no model.",
+   "takeaway": "A pure read chain — exact codes resolve deterministically; the LLM is used only by the Brain to pick the journeys."
+  },
+  {
+   "id": "goods-receipt",
+   "title": "Goods receipt and inventory",
+   "kind": "single",
+   "userQuery": "Receive 700 units of item M-001 for PO #45235, quality OK, freeze and move to inventory",
+   "summary": "One journey. The Resolver fires the PO-lookup service to validate quantity and resolves the fuzzy warehouse with the LLM; the Executioner then runs the 4-screen GR algorithm deterministically — and the context fills after each screen.",
+   "brainReturn": "The single goods-receipt journey gr_create with its guard (PO.state == Open). IDs + order only.",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey · gr_create",
+     "agent2": true
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Returns the single goods-receipt journey gr_create with its guard (PO.state == Open). IDs + order only.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates gr_create.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Maps po_no = 45235, item = M-001, quantity = 700, quality = OK (exact codes, keyword). FIRES the PO-lookup service to validate uncovered/orderable quantity ≥ 700. The warehouse/bin is a fuzzy reference, so the LLM resolves it. Emits the slot ledger.",
+     "uses": "thin slot view + PO-lookup service + Gemini 3 Pro",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Runs the GR algorithm as deterministic code — fetch PO → create freeze receipt → freeze acceptance (quality OK) → freeze movement (to inventory) — firing the four Ramco services in order. No LLM.",
+     "uses": "gr_create algorithm (4 steps) + GR services",
+     "llm": false
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “receive 700× M-001 for PO 45235, quality OK, freeze + move”",
+      "brain plan: gr_create (guard: PO Open)"
+     ]
+    },
+    {
+     "step": "Resolver maps + validates",
+     "add": [
+      "slots: po_no=45235, item=M-001, quantity=700, quality=OK",
+      "validated: uncovered qty ≥ 700 ✓",
+      "warehouse = WH-MAIN (LLM resolved)"
+     ]
+    },
+    {
+     "step": "Executioner · fetch PO",
+     "add": [
+      "fetched: PO 45235 context (order lines)"
+     ]
+    },
+    {
+     "step": "Executioner · create + freeze receipt",
+     "add": [
+      "receipt: GR-50121 frozen (FZ)"
+     ]
+    },
+    {
+     "step": "Executioner · freeze acceptance",
+     "add": [
+      "acceptance: quality OK confirmed"
+     ]
+    },
+    {
+     "step": "Executioner · freeze movement",
+     "add": [
+      "inventory: WH-MAIN +700 (M-001)"
+     ]
+    }
+   ],
+   "contextNote": "This shows the context filling INSIDE one Executioner run — each of the four screens writes its result back so the LLM can narrate progress to the user.",
+   "takeaway": "The Resolver fires the validation and resolves the fuzzy slot first; the multi-step screen sequence is the Executioner's deterministic algorithm, and each step updates the context."
+  },
+  {
+   "id": "po-audit",
+   "title": "PO audit — find POs with no approved PR",
+   "kind": "dynamic-logic-gate",
+   "userQuery": "Find POs created between June 1 and 12 with status Approved that have no linked approved PR",
+   "summary": "One inquiry journey, but the audit predicate is an in-journey decision the Brain does not supply. The Resolver resolves the filters and surfaces the predicate; the Executioner fetches + loops the coverage deterministically; the Resolver then judges the predicate (the dynamic slot).",
+   "brainReturn": "The single PO-search/inquiry journey. The audit predicate 'no linked approved PR' is NOT in the Brain's output — it is an in-journey decision Chia must surface.",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey · po_search  (with an in-journey logic gate)",
+     "agent2": true
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Returns the single PO-search/inquiry journey. The audit predicate is NOT in its output — it is an in-journey decision Chia must surface.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates po_search.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Maps date_from = Jun 1, date_to = Jun 12, status = Approved (keyword). SURFACES the in-journey logic gate the Brain did not supply: 'no linked approved PR' means the PR-PO coverage subscreen must be fired per PO and judged. Emits the filters + the predicate plan.",
+     "uses": "thin slot view (surface in-journey gate)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Runs deterministic code: fires the PO-search service with the filters, then loops over each PO firing the PR-PO coverage service. Pure data gathering, no LLM.",
+     "uses": "po_search service + PR-PO coverage service (looped)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "The dynamic slot. For each PO, judges the surfaced predicate over its coverage — does an approved PR exist? — and flags the violations with a one-line rationale.",
+     "uses": "Gemini 3 Pro (predicate judge)",
+     "llm": true
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “POs Jun 1-12, Approved, no linked approved PR”",
+      "brain plan: po_search (predicate NOT supplied)"
+     ]
+    },
+    {
+     "step": "Resolver maps + surfaces the gate",
+     "add": [
+      "slots: date 1–12 Jun, status = Approved",
+      "surfaced gate: predicate ‘no approved PR’ → fire PR-PO coverage per PO"
+     ]
+    },
+    {
+     "step": "Executioner · search",
+     "add": [
+      "fetched: 38 approved POs in range"
+     ]
+    },
+    {
+     "step": "Executioner · loop coverage",
+     "add": [
+      "fetched: PR-PO coverage for each of the 38 POs"
+     ]
+    },
+    {
+     "step": "Resolver · judge predicate",
+     "add": [
+      "flagged: 6 POs with no approved PR (+ rationale)"
+     ]
+    }
+   ],
+   "contextNote": "The Resolver brackets the Executioner here: it resolves filters + surfaces the gate, the Executioner gathers data, then the Resolver judges. The decision logic is extracted in the Resolver, not handed by the Brain.",
+   "takeaway": "The in-journey logic gate is surfaced and judged by the Resolver; the deterministic fetch/loop is the Executioner's."
+  },
+  {
+   "id": "top5",
+   "title": "List POs from the top 5 suppliers",
+   "kind": "dynamic-ranking",
+   "userQuery": "List the POs from our top 5 suppliers this quarter",
+   "summary": "The Resolver fires the supplier-spend service and ranks the top 5 (the dynamic slot), producing the 5 supplier codes; the Executioner then fetches their POs deterministically.",
+   "brainReturn": "The PO/supplier inquiry journey. 'Top 5' is NOT a fixed filter the Brain supplies — it is a ranking decision Chia makes in the Resolver.",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey · supplier/PO inquiry",
+     "agent2": true
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Returns the PO/supplier inquiry journey. 'Top 5' is a ranking decision Chia makes — not a fixed filter the Brain supplies.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates the supplier/PO inquiry journey; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Maps the period (this quarter). FIRES the supplier-spend service to get spend by supplier, then RANKS and selects the top 5 (the dynamic slot) — a decision, not a fixed condition. Emits the 5 supplier codes as slots.",
+     "uses": "thin slot view + supplier-spend service + Gemini 3 Pro",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Takes the 5 supplier codes from the Resolver and fires the PO-search service for those suppliers. Deterministic; no LLM.",
+     "uses": "po_search service",
+     "llm": false
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “POs from our top 5 suppliers this quarter”",
+      "brain plan: supplier/PO inquiry (ranking NOT a fixed filter)"
+     ]
+    },
+    {
+     "step": "Resolver fires spend + ranks",
+     "add": [
+      "slots: period = this quarter",
+      "fetched: spend by supplier",
+      "ranked: top 5 = [S-001, S-014, S-007, S-022, S-003]"
+     ]
+    },
+    {
+     "step": "Executioner fetches",
+     "add": [
+      "fetched: POs for those 5 suppliers"
+     ]
+    }
+   ],
+   "contextNote": "The Resolver fired the spend service and made the ranking decision (got the slots); the Executioner only fetched.",
+   "takeaway": "A clean Resolver-fires-service-then-ranks example: the Resolver produces the top-5 slots; the Executioner just fetches."
+  },
+  {
+   "id": "approve-two-algo",
+   "title": "Approve — bulk vs full detail (two algorithms)",
+   "kind": "two-algorithm",
+   "userQuery": "Approve PO 7790",
+   "summary": "The Brain hands back ONE approve_po file containing TWO algorithms. The Resolver — after the file is in hand — asks the user which they mean and checks authorization; the Executioner runs the chosen algorithm.",
+   "brainReturn": "ONE approve_po file that already contains TWO algorithms (Bulk Approve, Approve-after-full-detail) plus the guard PO.state == Fresh. The handoff carries both algorithms; the Brain does not pick.",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey · approve_po  (file carries two algorithms)",
+     "agent2": true
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Returns ONE approve_po file that already contains TWO algorithms (Bulk Approve, Approve-after-full-detail) and the guard. The handoff carries both; the Brain does not pick.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates approve_po.json (two algorithms inside); handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Maps po_no = 7790. Resolution (b): the file has two algorithms, so it ASKS the user — bulk approve, or approve after full detail? User intent selects. Resolution (c): fires the user-access service to confirm the user may approve. Emits the chosen algorithm + ledger.",
+     "uses": "thin slot view + user (asks) + user-access service",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Runs the CHOSEN algorithm as deterministic code, firing ApprovePO. PO Fresh → Open.",
+     "uses": "chosen approve algorithm + ApprovePO service",
+     "llm": false
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “approve PO 7790”",
+      "brain plan: approve_po (file carries TWO algorithms)"
+     ]
+    },
+    {
+     "step": "Resolver asks + authorizes",
+     "add": [
+      "slots: po_no = 7790",
+      "asked user → chose: Bulk Approve",
+      "auth: can_approve = yes"
+     ]
+    },
+    {
+     "step": "Executioner runs chosen algo",
+     "add": [
+      "po 7790: Fresh → Open (bulk)"
+     ]
+    }
+   ],
+   "contextNote": "Both algorithms arrive inside one file (the handoff). Only after that does the Resolver disambiguate with the user — and the chosen algorithm name is written to context.",
+   "takeaway": "Two algorithms in one file; the Resolver — not the Brain — asks the user which, then the Executioner runs it."
+  },
+  {
+   "id": "create-and-approve",
+   "title": "Create and approve (termination + authorization)",
+   "kind": "termination-auth",
+   "userQuery": "Create and approve a PO for this month's MRO items",
+   "summary": "Chia starts with one algorithm, create_po. The Resolver resolves the fuzzy item set and the authorization. At the termination, 'approve now' + authorized fires create-and-approve inline — a decision handoff, where the approve_po journey is loaded only if the user defers.",
+   "brainReturn": "The single create_po journey WITH its termination criterion (approve now or separately). The approve_po journey is NOT returned yet.",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey 1 · create_po  (+ termination criterion)",
+     "agent2": true
+    },
+    {
+     "key": "j2",
+     "title": "Journey 2 · approve_po  (conditional)",
+     "agent2": true,
+     "handoff": {
+      "kind": "decision",
+      "text": "if authorized + ‘approve now’ → fire approve INLINE; only on deferral is approve_po loaded as its own loop"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Returns the single create_po journey WITH its termination criterion (approve now or separately). The approve_po journey is NOT returned yet.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates create_po.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Maps 'this month's MRO items' (fuzzy → the LLM resolves the item set). Resolution (c) authorization: fires the user-access service — may this user approve? Emits the ledger + the authorization verdict.",
+     "uses": "thin slot view + Gemini 3 Pro + user-access service",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Runs create_po as deterministic code, firing CreatePO. PO minted Fresh; the termination criterion is reached.",
+     "uses": "create_po algorithm + CreatePO service",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Executioner",
+     "text": "If authorized and the user chose 'approve now', fires create-and-approve INLINE — the separate approve_po journey is never loaded. If the user defers, only THEN is approve_po loaded and run as its own Finder → Resolver → Executioner loop.",
+     "uses": "create-and-approve (inline) / else load approve_po",
+     "llm": false
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “create and approve a PO for this month’s MRO items”",
+      "brain plan: create_po (+ termination; approve NOT loaded yet)"
+     ]
+    },
+    {
+     "step": "Resolver resolves items + auth",
+     "add": [
+      "slots: MRO item set (LLM resolved)",
+      "auth: can_approve = yes"
+     ]
+    },
+    {
+     "step": "Executioner fires CreatePO",
+     "add": [
+      "po_no = PO-77001 (Fresh); termination reached"
+     ]
+    },
+    {
+     "step": "Handoff decision",
+     "add": [
+      "decision: authorized + ‘approve now’ → approve INLINE (approve_po never loaded)"
+     ]
+    },
+    {
+     "step": "Executioner approves inline",
+     "add": [
+      "po state: Fresh → Open"
+     ]
+    }
+   ],
+   "contextNote": "The second journey is loaded only on deferral. Nothing extra enters context when 'approve now' is chosen — the handoff itself is a decision, recorded in context.",
+   "takeaway": "One algorithm + a termination criterion; authorization (resolved in the Resolver) decides whether approve fires inline or as a second journey."
+  },
+  {
+   "id": "suppliers-hold",
+   "title": "Suppliers on hold with active POs (decision handoff)",
+   "kind": "dynamic-decision-handoff",
+   "userQuery": "Show me all suppliers who have active POs this quarter but are currently on Hold Buy or Hold Payment status",
+   "summary": "L2-TC-18. Two journeys joined by a HANDOFF AGENT, not a field-map: Journey 1 fetches the active POs, then the handoff agent dedupes them to the DISTINCT suppliers and reframes the next query — a decision the Brain's field map cannot do. Journey 2 fetches each supplier's status; the Resolver filters to Hold Buy / Hold Payment.",
+   "brainReturn": "Chain po_search (active POs this quarter) → supplier_status, with a field map (PO.supplier → supplier list). The 'distinct suppliers + on-hold filter' is a runtime decision the Brain does NOT bake in.",
+   "groups": [
+    {
+     "key": "h",
+     "title": "Agent 1 relays → Brain SDK returns the plan",
+     "agent2": false
+    },
+    {
+     "key": "j1",
+     "title": "Journey 1 · po_search (active POs)",
+     "agent2": true
+    },
+    {
+     "key": "j2",
+     "title": "Journey 2 · supplier_status",
+     "agent2": true,
+     "handoff": {
+      "kind": "decision",
+      "text": "dedupe the active POs to the DISTINCT suppliers, then reframe the next query as ‘get hold status for these suppliers’ — not a 1:1 field copy"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "group": "h",
+     "actor": "User",
+     "text": "Types the natural-language request.",
+     "uses": "",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Agent 1",
+     "text": "Relays the request to the Brain SDK once — it does not reason about the journey itself.",
+     "uses": "Brain SDK (tool call)",
+     "llm": false
+    },
+    {
+     "group": "h",
+     "actor": "Brain SDK",
+     "text": "Returns the chain po_search (active POs this quarter) → supplier_status with the field map (PO.supplier → supplier list). The dedupe + on-hold filter is a runtime decision the Brain does NOT bake in.",
+     "uses": "journey knowledge graph (graph-ranking)",
+     "llm": true
+    },
+    {
+     "group": "j1",
+     "actor": "Finder",
+     "text": "Locates po_search.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Resolver",
+     "text": "Maps period = this quarter, status = active (Open). Keyword.",
+     "uses": "thin slot view",
+     "llm": false
+    },
+    {
+     "group": "j1",
+     "actor": "Executioner",
+     "text": "Fires the po_search service; returns the active POs — each carrying a supplier code (with many duplicates).",
+     "uses": "po_search service",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Finder",
+     "text": "Locates supplier_status.json; handle only.",
+     "uses": "journey-file DB (locate)",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Resolver",
+     "text": "Receives the DISTINCT suppliers from the handoff agent. Surfaces the dynamic filter: keep only suppliers whose status ∈ {Hold Buy, Hold Payment}. Emits the supplier set + the predicate.",
+     "uses": "thin slot view (surface filter)",
+     "llm": true
+    },
+    {
+     "group": "j2",
+     "actor": "Executioner",
+     "text": "Fires the supplier-status service for each distinct supplier; returns each one's current status (Active / Hold Buy / Hold Payment …). Deterministic loop.",
+     "uses": "supplier-status service (looped)",
+     "llm": false
+    },
+    {
+     "group": "j2",
+     "actor": "Resolver",
+     "text": "Judges the filter: keeps the suppliers on Hold Buy or Hold Payment and presents them.",
+     "uses": "Gemini 3 Pro (filter judge)",
+     "llm": true
+    }
+   ],
+   "context_trace": [
+    {
+     "step": "Brain SDK returns the plan",
+     "add": [
+      "conversation: “suppliers w/ active POs this quarter on Hold Buy/Hold Payment”",
+      "brain plan: po_search(active) → supplier_status (+ field map)"
+     ]
+    },
+    {
+     "step": "J1 · Resolver",
+     "add": [
+      "slots(po_search): period = this quarter, status = active"
+     ]
+    },
+    {
+     "step": "J1 · Executioner",
+     "add": [
+      "fetched: 240 active POs (each w/ a supplier code — many duplicates)"
+     ]
+    },
+    {
+     "step": "Handoff AGENT decides",
+     "add": [
+      "decision: distinct suppliers = 57 (deduped from 240 POs)",
+      "reframed query: ‘hold status for these 57 suppliers’"
+     ]
+    },
+    {
+     "step": "J2 · Resolver surfaces filter",
+     "add": [
+      "surfaced filter: keep status ∈ {Hold Buy, Hold Payment}"
+     ]
+    },
+    {
+     "step": "J2 · Executioner loops",
+     "add": [
+      "fetched: current status for the 57 suppliers"
+     ]
+    },
+    {
+     "step": "J2 · Resolver judges",
+     "add": [
+      "result: 9 suppliers on Hold Buy / Hold Payment (+ which POs)"
+     ]
+    }
+   ],
+   "contextNote": "The handoff is NOT a field-map here. A Handoff agent reasons over Journey 1's output (240 POs) to produce Journey 2's input (57 distinct suppliers) and reframes the question — the kind of boundary decision the Brain never bakes in.",
+   "takeaway": "A handoff can be a DECISION, not a copy: the handoff agent dedupes + reframes between journeys. Watch the context go 240 POs → 57 suppliers → 9 on hold."
+  }
+ ]
+}
